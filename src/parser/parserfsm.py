@@ -37,8 +37,8 @@ class ParserFSM(StateMachine):  # pylint: disable=too-many-instance-attributes
     # Event transitions
     initialization: TransitionList = starting.to(idling)
     message_received: TransitionList = (idling.to(running)
-                                        | running.to(internal=True)
-                                        | logging.to(internal=True))
+                                        | running.to(running, internal=True)
+                                        | logging.to(logging, internal=True))
     no_messages_to_process: TransitionList = (running.to(idling)
                                               | logging.to(idling))
     log_started: TransitionList = (running.to(logging) | idling.to(logging))

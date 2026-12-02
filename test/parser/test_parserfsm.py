@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -75,3 +75,17 @@ class TestParserFSM(unittest.TestCase):
         parser_fsm = ParserFSM()
         parser_fsm.new_telemetry_status(SimpleNamespace(state=99))
         self.assertIn(parser_fsm.starting, parser_fsm.configuration)
+
+    @patch("src.parser.parserfsm.Timer")
+    def test_repeated_messages_are_allowed_while_active(self, _timer) -> None:
+        """Repeated data messages reset the timer without raising a transition error."""
+        parser_fsm = ParserFSM()
+        parser_fsm.send("initialization")
+
+        parser_fsm.msg_incoming()
+        parser_fsm.msg_incoming()
+        self.assertIn(parser_fsm.running, parser_fsm.configuration)
+
+        parser_fsm.send("log_started")
+        parser_fsm.msg_incoming()
+        self.assertIn(parser_fsm.logging, parser_fsm.configuration)
