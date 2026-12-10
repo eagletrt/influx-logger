@@ -102,7 +102,10 @@ class MsgDispatcher:
             "+/+/info/version/libcan",
             "+/+/info/version/gpslib",
         ]
-        for topic in version_topics:
+        status_topics = [
+            "+/+/status/info",
+        ]
+        for topic in version_topics + status_topics:
             try:
                 self.mqtt.connection.subscribe(topic)
                 logger.info(

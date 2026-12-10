@@ -111,9 +111,9 @@ class TestMsgDispatcher(TestCase):
         subscriptions = [
             call.args[0] for call in mqtt.connection.subscribe.call_args_list
         ]
-        self.assertEqual(subscriptions[:3], [
+        self.assertEqual(subscriptions, [
             "+/+/info/version/serializers", "+/+/info/version/libcan",
-            "+/+/info/version/gpslib"
+            "+/+/info/version/gpslib", "+/+/status/info"
         ])
 
     def test_set_writer_lifecycle_and_version_wrappers(self):

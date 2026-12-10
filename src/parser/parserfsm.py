@@ -11,6 +11,7 @@ from statemachine.contrib.diagram import DotGraphMachine
 from statemachine.orderedset import OrderedSet
 from statemachine.transition_list import TransitionList
 
+from src.parser.telemetry_state import TelemetryState
 from src.utils.logger_utils import logger
 
 TLM_LOGGING_STATES: set[int] = {
@@ -313,10 +314,10 @@ class ParserFSM(StateMachine):  # pylint: disable=too-many-instance-attributes
         """
         #logger.info("parserfsm: New telemetry status received: %s", telemetry_status)
         try:
-            telemetry_state: int = int(telemetry_status.state)
-            if telemetry_state:
-                if self.__set_tlm_state(telemetry_state):
-                    self.__tlm_state_changed(telemetry_state)
+            telemetry_state: int = int(
+                TelemetryState(telemetry_status.state).value)
+            if self.__set_tlm_state(telemetry_state):
+                self.__tlm_state_changed(telemetry_state)
         except ValueError as e:
             logger.error("%s - Error setting current state: %s",
                          self.get_log_header(), str(e))
@@ -341,11 +342,12 @@ class ParserFSM(StateMachine):  # pylint: disable=too-many-instance-attributes
             new_state: The new telemetry state.
         """
         self.log_state(f"Telemetry state changed to: {new_state}")
-        if self.__is_state_in_logging_states(
-                new_state) and not self.is_logging():
-            self.send('log_started')
-        elif self.__is_state_in_logging_states(
-                new_state) and self.is_logging():
+        if self.__is_state_in_logging_states(new_state):
+            if self.is_logging():
+                self.send('log_stopped')
+            else:
+                self.send('log_started')
+        elif self.is_logging():
             self.send('log_stopped')
 
     def msg_incoming(self) -> None:

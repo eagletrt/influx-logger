@@ -54,3 +54,6 @@ ignore_patterns = [
   ".venv/*",
   "**/.venv/*",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
