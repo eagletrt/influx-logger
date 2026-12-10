@@ -295,11 +295,10 @@ class ParserFSM(StateMachine):  # pylint: disable=too-many-instance-attributes
         try:
             telemetry_state: TelemetryState = TelemetryState(
                 telemetry_status.state)
-            if telemetry_state:
-                state_changed: bool = self.tlm_fsm.set_current_state(
-                    telemetry_state)
-                if state_changed:
-                    self.__tlm_state_changed(telemetry_state)
+            state_changed: bool = self.tlm_fsm.set_current_state(
+                telemetry_state)
+            if state_changed:
+                self.__tlm_state_changed(telemetry_state)
         except ValueError as e:
             logger.error("%s - Error setting current state: %s",
                          self.get_log_header(), str(e))

@@ -101,3 +101,21 @@ class TestParserFSM(unittest.TestCase):
         parser_fsm.send("log_started")
         parser_fsm.msg_incoming()
         self.assertIn(parser_fsm.logging, parser_fsm.configuration)
+
+    def test_telemetry_run_and_init_transitions_update_logging(self) -> None:
+        """Telemetry RUN enables logging and transitioning back to INIT disables it."""
+        parser_fsm = ParserFSM()
+        parser_fsm.send("initialization")
+
+        parser_fsm.new_telemetry_status(
+            SimpleNamespace(state=TelemetryState.RUN.value))
+        self.assertTrue(parser_fsm.is_logging())
+
+        parser_fsm.new_telemetry_status(
+            SimpleNamespace(state=TelemetryState.ERROR.value))
+        self.assertFalse(parser_fsm.is_logging())
+
+        parser_fsm.new_telemetry_status(
+            SimpleNamespace(state=TelemetryState.INIT.value))
+        self.assertIn(parser_fsm.tlm_fsm.initializing,
+                      parser_fsm.tlm_fsm.configuration)
