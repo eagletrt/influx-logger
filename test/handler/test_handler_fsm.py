@@ -54,7 +54,7 @@ class TestHandlerFSM(unittest.TestCase):
         """Transition to disconnection when a connection drops."""
         fsm = object.__new__(HandlerFSM)
         dummy_condition = _DummyCondition()
-        fsm._HandlerFSM__connection_condition = dummy_condition  # pylint: disable=protected-access
+        fsm._connection_condition = dummy_condition  # pylint: disable=protected-access
         fsm.are_both_connected = MagicMock(side_effect=[True, False, False])
         fsm.send = MagicMock()
         fsm.log_state = MagicMock()
@@ -72,9 +72,9 @@ class TestHandlerFSM(unittest.TestCase):
         fsm.config = SimpleNamespace(github_token="token")
         fsm.handler = MagicMock()
         fsm.send = MagicMock()
-        fsm._HandlerFSM__notify_connection_change = MagicMock()  # pylint: disable=protected-access
-        fsm._HandlerFSM__connection_condition = _DummyCondition()  # pylint: disable=protected-access
-        setattr(fsm, "_HandlerFSM__event", False)
+        fsm._notify_connection_change = MagicMock()  # pylint: disable=protected-access
+        fsm._connection_condition = _DummyCondition()  # pylint: disable=protected-access
+        fsm._event = False  # pylint: disable=protected-access
         with patch.object(LibcanManager, "TOKEN", None):
             HandlerFSM.do_start(fsm)
         fsm.handler.set.assert_called_once()
@@ -85,7 +85,7 @@ class TestHandlerFSM(unittest.TestCase):
         fsm.msg_dispatcher.graceful_stop.assert_called_once_with()
         fsm.handler.stop_connections.assert_called_once_with()
         HandlerFSM.stop_machine(fsm)
-        self.assertTrue(getattr(fsm, "_HandlerFSM__event"))
+        self.assertTrue(fsm._event)  # pylint: disable=protected-access
         self.assertEqual(fsm.send.call_args_list[-1].args, ("finish", ))
 
     def test_idle_and_running_entry_setup(self):
@@ -103,7 +103,7 @@ class TestHandlerFSM(unittest.TestCase):
             "logs": "l"
         }),
                                      excluded_networks=[])
-        fsm.handler = SimpleNamespace(influx_adr=MagicMock(), mqtt=MagicMock())
+        fsm.handler = SimpleNamespace(influx=MagicMock(), mqtt=MagicMock())
         fsm.msg_dispatcher = MagicMock()
         fsm.do_run = MagicMock()
         with patch("src.handler.handler_fsm.InfluxWriter") as writer_cls:
@@ -126,7 +126,7 @@ class TestHandlerFSM(unittest.TestCase):
         fsm.are_both_connected = MagicMock(return_value=True)
         fsm.log_state = MagicMock()
         fsm.send = MagicMock()
-        fsm._HandlerFSM__event = False  # pylint: disable=protected-access
+        fsm._event = False  # pylint: disable=protected-access
         HandlerFSM.do_idle(fsm)
         fsm.handler.start_connections.assert_called_once_with()
         fsm.send.assert_called_once_with("connection")
@@ -137,8 +137,8 @@ class TestHandlerFSM(unittest.TestCase):
         """
         fsm = object.__new__(HandlerFSM)
         condition = _DummyCondition()
-        fsm._HandlerFSM__connection_condition = condition  # pylint: disable=protected-access
+        fsm._connection_condition = condition  # pylint: disable=protected-access
         fsm.log_state = MagicMock()
-        HandlerFSM._HandlerFSM__notify_connection_change(fsm)  # pylint: disable=protected-access
+        HandlerFSM._notify_connection_change(fsm)  # pylint: disable=protected-access
         fsm.log_state.assert_called_once_with(
             "Connection state changed, notifying FSM")

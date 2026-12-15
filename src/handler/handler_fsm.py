@@ -71,20 +71,20 @@ class HandlerFSM(Thread, StateMachine):
         Configuration object containing
         settings for MQTT and InfluxDB connections.
         '''
-        self.__connection_condition: Condition = Condition()
+        self._connection_condition: Condition = Condition()
         '''
         Condition variable used to synchronize connection state
         changes between threads.
         '''
         self.handler: ConnectionHandler = ConnectionHandler(
             self.config,
-            on_state_change=self.__notify_connection_change,
+            on_state_change=self._notify_connection_change,
         )
         '''
         ConnectionHandler object responsible for managing
         connections to InfluxDB and MQTT broker.
         '''
-        self.__event: bool = False
+        self._event: bool = False
         '''
         Flag indicating whether an event has occurred that
         requires the FSM to transition to a different state.
@@ -92,10 +92,10 @@ class HandlerFSM(Thread, StateMachine):
         Thread.__init__(self, name=name)
         StateMachine.__init__(self)
 
-    def __notify_connection_change(self) -> None:
+    def _notify_connection_change(self) -> None:
         self.log_state("Connection state changed, notifying FSM")
-        with self.__connection_condition:
-            self.__connection_condition.notify_all()
+        with self._connection_condition:
+            self._connection_condition.notify_all()
 
     @staticmethod
     def draw(filename: str = 'handler_fsm.png'):
@@ -241,7 +241,7 @@ class HandlerFSM(Thread, StateMachine):
         # Set the InfluxWriter and MQTT connection in the MsgDispatcher
         self.msg_dispatcher.set(
             influx_writer=InfluxWriter(
-                client=self.handler.influx_adr,
+                client=self.handler.influx,
                 adr_bucket=self.config.influx.buckets["adr"],
                 log_bucket=self.config.influx.buckets["logs"],
                 excluded_networks=self.config.excluded_networks),
@@ -273,7 +273,7 @@ class HandlerFSM(Thread, StateMachine):
             LibcanManager.TOKEN = self.config.github_token
         self.handler.set(
             self.config,
-            on_state_change=self.__notify_connection_change,
+            on_state_change=self._notify_connection_change,
             on_message=self.__on_mqtt_message,
         )
         self.send('init')
@@ -290,11 +290,11 @@ class HandlerFSM(Thread, StateMachine):
         If neither connection is established, it remains in the idle state
         and continues to check for both connections.
         """
-        self.__event = False
+        self._event = False
         self.handler.start_connections()
-        while not self.__event and not self.are_both_connected():
-            with self.__connection_condition:
-                self.__connection_condition.wait(timeout=2.0)
+        while not self._event and not self.are_both_connected():
+            with self._connection_condition:
+                self._connection_condition.wait(timeout=2.0)
             self.log_state("trying connection")
             self.handler.start_connections()
         if self.are_both_connected():
@@ -311,11 +311,11 @@ class HandlerFSM(Thread, StateMachine):
         triggers the disconnection event to transition back to the idle
         state and continues to check for both connections.
         """
-        self.__event = False
-        while not self.__event and self.are_both_connected():
+        self._event = False
+        while not self._event and self.are_both_connected():
             self.log_state("Running")
-            with self.__connection_condition:
-                self.__connection_condition.wait(timeout=60)
+            with self._connection_condition:
+                self._connection_condition.wait(timeout=60)
         if not self.are_both_connected():
             self.log_state("Connection lost, transitioning to idle state")
             self.send('disconnection')
@@ -353,10 +353,10 @@ class HandlerFSM(Thread, StateMachine):
         It triggers the finish event to transition to the final state
         and perform any necessary cleanup operations.
         """
-        self.__event = True
+        self._event = True
         self.send('finish')
-        with self.__connection_condition:
-            self.__connection_condition.notify_all()
+        with self._connection_condition:
+            self._connection_condition.notify_all()
 
     def run(self):
         self.log_state("Thread started")
