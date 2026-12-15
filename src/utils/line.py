@@ -146,7 +146,7 @@ class Line:
         Returns:
             influxdb_client.Point: The converted InfluxDB Point object.
         '''
-        point: Point = Point(self.measurement)
+        point: Point = Point(self.measurement.upper())
         for key, value in self.tags.items():
             point.tag(key, value)
         for field, value in self.fields.items():
