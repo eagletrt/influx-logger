@@ -99,6 +99,44 @@ class TestParserUnits(TestCase):
         self.assertEqual(len(points), 2)
         self.assertEqual(len(self.parser.pop_points(BucketType.ADR)), 1)
 
+    def test_libcan_catalog_adds_standard_name_per_field(self):
+        """Catalogued CAN fields are saved as points with individual tags."""
+        self.parser.can_catalogs[("v", "d", "bms")] = {
+            "networks": [{
+                "name":
+                "bms",
+                "messages": [{
+                    "name":
+                    "Sample",
+                    "fields": [{
+                        "name": "speed",
+                        "standard_name": "Vehicle_speed_mps"
+                    }, {
+                        "name": "temperature",
+                        "standard_name": "Vehicle_temperature_C"
+                    }]
+                }]
+            }]
+        }
+        with patch.object(self.parser, "timer_touch"):
+            self.parser.push("sample", {
+                "timestamp": 10,
+                "speed": 3.5,
+                "temperature": 22.0
+            }, {
+                "vehicle-id": "v",
+                "device-id": "d",
+                "network": "bms"
+            })
+
+        lines = self.parser.pop_points(BucketType.ADR, 2)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0].fields, {"speed": 3.5})
+        self.assertEqual(lines[0].tags["standard_name"], "Vehicle_speed_mps")
+        self.assertEqual(lines[1].fields, {"temperature": 22.0})
+        self.assertEqual(lines[1].tags["standard_name"],
+                         "Vehicle_temperature_C")
+
     def test_commit_records_handles_lists_and_invalid_empty_records(self):
         """
         Tests that commit_to_destination_list handles

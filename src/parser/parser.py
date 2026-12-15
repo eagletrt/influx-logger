@@ -100,6 +100,8 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
         Set of blacklisted networks that have failed to 
         download their .proto descriptor.
         '''
+        self.can_catalogs: dict[tuple[str, str, str], dict[str, Any]] = {}
+        '''Cached libcan catalogs keyed by vehicle, device, and network.'''
         self.blacklist_threshold: int = 3
         '''
         Threshold for blacklisting a network after consecutive
@@ -217,7 +219,7 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             with self.row_queue_not_empty:
                 self.row_queue_not_empty.notify_all()
 
-    def parse_msg(self, msg: tuple[list[str], bytes]) -> None:  # pylint: disable=too-many-return-statements,too-many-locals
+    def parse_msg(self, msg: tuple[list[str], bytes]) -> None:  # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches,too-many-statements
         """
         Parses a message and appends it to the destination list.
         Args:
@@ -321,6 +323,17 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             "device-id": device_id,
             "network": network,
         }
+        if library is LibcanManager:
+            catalog_key = (vehicle_id, device_id, network)
+            catalog = self.can_catalogs.get(catalog_key)
+            if catalog is None:
+                catalog = LibcanManager.load_catalog(version)
+                if catalog is None and self.protobuf_manager.proto_version_downloaded(
+                        version, network, LibcanManager):
+                    LibcanManager.download_catalog(version)
+                    catalog = LibcanManager.load_catalog(version)
+            if catalog is not None:
+                self.can_catalogs[catalog_key] = catalog
         # If the message content contains a "valuesPack" key and its value is a dictionary,
         # extract the inner dictionary for processing
         if "valuesPack" in message_content and isinstance(
@@ -468,10 +481,7 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
                         # Expand the columnar record into row-wise records
                         for row in Parser._expand_columnar_record(record):
                             # Push each row-wise record to the line repository
-                            line: Line = Line.from_object(
-                                row, measurement, tags)
-                            #logger.info("parser: Line: %s", line)
-                            self.__append_to_destination_list(line)
+                            self._save_record(row, measurement, tags)
                 return
             #logger.info(
             #    "parser: Received row-wise record for measurement '%s': %s",
@@ -479,25 +489,7 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             #    record
             #    )
             # Create a Line object from the record and add it to the destination list
-            try:
-                line: Line = Line.from_object(record, measurement, tags)
-            except ValueError as e:
-                if str(e) == "Missing fields":
-                    #logger.warning(
-                    #    "parser: Skipping record for measurement '%s' due to missing fields: %s",
-                    #    measurement, record)
-                    return
-                logger.error(
-                    "parser: Error creating Line from record for measurement '%s': %s",
-                    measurement, str(e))
-                return
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.error(
-                    "parser: Error creating Line from record for measurement '%s': %s",
-                    measurement, str(e))
-                return
-            #logger.info("parser: Line: %s", line)
-            self.__append_to_destination_list(line)
+            self._save_record(record, measurement, tags)
         elif isinstance(record, str):
             #logger.warning(
             #    "Handler: Received a string record for measurement '%s': %s. Skipping.",
@@ -508,6 +500,54 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
                 "Handler: Invalid record received from device for measurement '%s', type: %s.",
                 measurement, type(record))
             return
+
+    def _save_record(self, record: dict[str, Any], measurement: str,
+                     tags: dict[str, str]) -> None:
+        """Save a decoded record, adding catalog tags to libcan fields."""
+        catalog = self.can_catalogs.get(
+            (tags.get("vehicle-id",
+                      ""), tags.get("device-id", ""), tags.get("network", "")))
+        standard_names = LibcanManager.standard_names(catalog,
+                                                      tags.get("network", ""),
+                                                      measurement)
+        if standard_names:
+            timestamp_fields = {
+                key: value
+                for key, value in record.items() if key in TIMESTAMP_KEYS
+            }
+            value_fields = {
+                key: value
+                for key, value in record.items() if key not in TIMESTAMP_KEYS
+            }
+            for field_name, field_value in value_fields.items():
+                field_record = dict(timestamp_fields)
+                field_record[field_name] = field_value
+                field_tags = dict(tags)
+                standard_name = standard_names.get(field_name)
+                if standard_name is not None:
+                    field_tags["standard_name"] = standard_name
+                self._append_line(field_record, measurement, field_tags)
+            return
+        self._append_line(record, measurement, tags)
+
+    def _append_line(self, record: dict[str, Any], measurement: str,
+                     tags: dict[str, str]) -> None:
+        """Create and enqueue one line, preserving parser error handling."""
+        try:
+            line: Line = Line.from_object(record, measurement, tags)
+        except ValueError as e:
+            if str(e) == "Missing fields":
+                return
+            logger.error(
+                "parser: Error creating Line from record for measurement '%s': %s",
+                measurement, str(e))
+            return
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logger.error(
+                "parser: Error creating Line from record for measurement '%s': %s",
+                measurement, str(e))
+            return
+        self.__append_to_destination_list(line)
 
     @staticmethod
     def _expand_columnar_record(

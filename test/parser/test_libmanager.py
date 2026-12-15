@@ -73,6 +73,26 @@ class TestLibManager(TestCase):
                                             cache=str(cache)))
             self.assertTrue((version / "proto" / "network.proto").exists())
 
+    def test_download_saves_additional_files_in_version_cache(self):
+        """Additional metadata files are saved alongside the downloaded proto."""
+        with TemporaryDirectory() as temp:
+            cache = Path(temp) / "cache"
+            proto_response = MagicMock(ok=True, text="syntax = 'proto3';")
+            catalog_response = MagicMock(ok=True, text='{"networks": []}')
+            with patch("src.parser.libmanager.get",
+                       side_effect=[proto_response, catalog_response]):
+                self.assertTrue(
+                    LibManager.download("abc",
+                                        "network", ["https://x/hash"],
+                                        cache=str(cache),
+                                        additional_files=[
+                                            ("https://x/catalog.json",
+                                             "catalog.json")
+                                        ]))
+            self.assertEqual(
+                (cache / "abc" / "catalog.json").read_text(encoding="utf-8"),
+                '{"networks": []}')
+
     def test_concrete_manager_contracts(self):
         """
         Tests that ConcreteLibManager implements the required methods of LibManager.
