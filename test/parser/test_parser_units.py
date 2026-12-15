@@ -99,43 +99,88 @@ class TestParserUnits(TestCase):
         self.assertEqual(len(points), 2)
         self.assertEqual(len(self.parser.pop_points(BucketType.ADR)), 1)
 
-    def test_libcan_catalog_adds_standard_name_per_field(self):
-        """Catalogued CAN fields are saved as points with individual tags."""
-        self.parser.can_catalogs[("v", "d", "bms")] = {
-            "networks": [{
-                "name":
-                "bms",
-                "messages": [{
-                    "name":
-                    "Sample",
-                    "fields": [{
-                        "name": "speed",
-                        "standard_name": "Vehicle_speed_mps"
-                    }, {
-                        "name": "temperature",
-                        "standard_name": "Vehicle_temperature_C"
-                    }]
-                }]
-            }]
+    def test_standard_name_is_added_per_field(self):
+        """Fields with a standard name get their own line, others share one."""
+        self.parser.device_versions["v/d"] = {LibcanManager: "abc"}
+        self.parser.can_standard_names["abc"] = {
+            ("bms", "sample"): {
+                "speed": "Speed_mps",
+                "group_mux1_cell7": "Cell7_V"
+            }
         }
-        with patch.object(self.parser, "timer_touch"):
-            self.parser.push("sample", {
+        tags = {"vehicle-id": "v", "device-id": "d", "network": "bms"}
+        self.parser.push(
+            "sample", {
                 "timestamp": 10,
                 "speed": 3.5,
-                "temperature": 22.0
-            }, {
-                "vehicle-id": "v",
-                "device-id": "d",
-                "network": "bms"
-            })
+                "group": 1,
+                "group_mux1": {
+                    "cell7": 3.7
+                },
+                "other": 2
+            }, tags)
 
-        lines = self.parser.pop_points(BucketType.ADR, 2)
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[0].fields, {"speed": 3.5})
-        self.assertEqual(lines[0].tags["standard_name"], "Vehicle_speed_mps")
-        self.assertEqual(lines[1].fields, {"temperature": 22.0})
-        self.assertEqual(lines[1].tags["standard_name"],
-                         "Vehicle_temperature_C")
+        lines = self.parser.pop_points(BucketType.ADR)
+        self.assertEqual([(line.fields, line.tags.get("standard_name"))
+                          for line in lines], [({
+                              "speed": 3.5
+                          }, "Speed_mps"),
+                                               ({
+                                                   "group_mux1_cell7": 3.7
+                                               }, "Cell7_V"),
+                                               ({
+                                                   "group": 1,
+                                                   "other": 2
+                                               }, None)])
+        self.assertEqual({line.timestamp for line in lines}, {10})
+        self.assertNotIn("standard_name", tags)
+
+    def test_standard_names_follow_device_version(self):
+        """A device that changes libcan version uses the matching names."""
+        self.parser.can_standard_names = {
+            "old": {
+                ("bms", "sample"): {
+                    "speed": "Old"
+                }
+            },
+            "new": {
+                ("bms", "sample"): {
+                    "speed": "New"
+                }
+            },
+        }
+        tags = {"vehicle-id": "v", "device-id": "d", "network": "bms"}
+        for version in ("old", "new"):
+            self.parser.device_versions["v/d"] = {LibcanManager: version}
+            self.parser.push("sample", {"timestamp": 10, "speed": 1.0}, tags)
+        self.assertEqual([
+            line.tags["standard_name"]
+            for line in self.parser.pop_points(BucketType.ADR)
+        ], ["Old", "New"])
+
+    def test_missing_catalog_is_requested_once_and_data_is_saved(self):
+        """Without a catalog, messages are saved untagged and not retried."""
+        self.parser.device_versions["v/d"] = {LibcanManager: "abc"}
+        decoder = MagicMock()
+        decoder.decode.return_value = {
+            "sample": [{
+                "timestamp": 1,
+                "speed": 2
+            }]
+        }
+        self.parser.protobuf_manager.version_descriptors = {
+            "abc": {
+                "bms": decoder
+            }
+        }
+        with patch.object(LibcanManager, "get_standard_names",
+                          return_value={}) as get_standard_names:
+            self.parser.parse_msg((["v", "d", "bms"], b"x"))
+            self.parser.parse_msg((["v", "d", "bms"], b"x"))
+        get_standard_names.assert_called_once_with("abc")
+        lines = self.parser.pop_points(BucketType.ADR)
+        self.assertEqual([line.fields for line in lines], [{"speed": 2}] * 2)
+        self.assertNotIn("standard_name", lines[0].tags)
 
     def test_commit_records_handles_lists_and_invalid_empty_records(self):
         """
@@ -177,7 +222,9 @@ class TestParserUnits(TestCase):
         }
         self.parser.protobuf_manager.version_descriptors["version"][
             "can"] = decoder
-        with patch.object(self.parser, "commit_to_destination_list") as commit:
+        with patch.object(self.parser, "commit_to_destination_list") as commit, \
+                patch.object(LibcanManager, "get_standard_names",
+                             return_value={}):
             self.parser.parse_msg((["v", "d", "can"], b"data"))
         decoder.decode.assert_called_once_with(b"data")
         commit.assert_called_once_with({"sample": [{

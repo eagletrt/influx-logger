@@ -149,7 +149,7 @@ class Line:
         point: Point = Point(self.measurement)
         for key, value in self.tags.items():
             point.tag(key, value)
-        for field, value in Line._flatten_fields(self.fields).items():
+        for field, value in Line.flatten_fields(self.fields).items():
             point.field(field, value)
         normalized_timestamp = self._normalize_timestamp(
             self.timestamp, timestamp_precision)
@@ -157,8 +157,8 @@ class Line:
         return point
 
     @staticmethod
-    def _flatten_fields(fields: dict[str, Any],
-                        prefix: str = "") -> dict[str, Any]:
+    def flatten_fields(fields: dict[str, Any],
+                       prefix: str = "") -> dict[str, Any]:
         """Flatten nested mappings into InfluxDB-compatible scalar fields.
 
         InfluxDB fields cannot contain mappings. Nested mappings are therefore
@@ -169,7 +169,7 @@ class Line:
         for key, value in fields.items():
             field_name = f"{prefix}_{key}" if prefix else str(key)
             if isinstance(value, dict):
-                flattened.update(Line._flatten_fields(value, field_name))
+                flattened.update(Line.flatten_fields(value, field_name))
             elif isinstance(value, (list, tuple)):
                 flattened[field_name] = json.dumps(value,
                                                    separators=(",", ":"),

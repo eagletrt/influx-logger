@@ -1,5 +1,6 @@
 """Tests for repository lookup and protobuf cache paths."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -73,25 +74,61 @@ class TestLibManager(TestCase):
                                             cache=str(cache)))
             self.assertTrue((version / "proto" / "network.proto").exists())
 
-    def test_download_saves_additional_files_in_version_cache(self):
-        """Additional metadata files are saved alongside the downloaded proto."""
-        with TemporaryDirectory() as temp:
-            cache = Path(temp) / "cache"
-            proto_response = MagicMock(ok=True, text="syntax = 'proto3';")
-            catalog_response = MagicMock(ok=True, text='{"networks": []}')
-            with patch("src.parser.libmanager.get",
-                       side_effect=[proto_response, catalog_response]):
-                self.assertTrue(
-                    LibManager.download("abc",
-                                        "network", ["https://x/hash"],
-                                        cache=str(cache),
-                                        additional_files=[
-                                            ("https://x/catalog.json",
-                                             "catalog.json")
-                                        ]))
-            self.assertEqual(
-                (cache / "abc" / "catalog.json").read_text(encoding="utf-8"),
-                '{"networks": []}')
+    def test_standard_names_come_from_the_libcan_commit(self):
+        """The catalog is downloaded from the libcan commit, then cached."""
+        catalog = {
+            "networks": [{
+                "name":
+                "bms",
+                "messages": [{
+                    "name":
+                    "VOLTAGE",
+                    "fields": [{
+                        "name": "group",
+                        "standard_name": None
+                    }, {
+                        "name": "total",
+                        "standard_name": "Total_V"
+                    }, {
+                        "name": "cell7",
+                        "standard_name": "Cell7_V",
+                        "mux": {
+                            "selector": "group",
+                            "value": 1
+                        }
+                    }]
+                }]
+            }]
+        }
+        expected = {
+            ("bms", "voltage"): {
+                "total": "Total_V",
+                "group_mux1_cell7": "Cell7_V"
+            }
+        }
+        with TemporaryDirectory() as temp, \
+                patch.object(LibcanManager, "CACHE_DIR", temp), \
+                patch("src.parser.libmanager.get") as get:
+            get.return_value = MagicMock(ok=True, text=json.dumps(catalog))
+            self.assertEqual(LibcanManager.get_standard_names("abc"), expected)
+            self.assertEqual(LibcanManager.get_standard_names("abc"), expected)
+            get.assert_called_once()
+            self.assertIn("/libcan-sw/abc/catalog.json", get.call_args.args[0])
+
+    def test_standard_names_are_empty_without_a_valid_catalog(self):
+        """Missing, unreachable, or malformed catalogs are not fatal."""
+        responses = [
+            MagicMock(ok=False, status_code=404),
+            OSError("offline"),
+            MagicMock(ok=True, text="not json"),
+            MagicMock(ok=True, text='{"networks": [{"name": null}]}'),
+        ]
+        for response in responses:
+            with self.subTest(response=response), \
+                    TemporaryDirectory() as temp, \
+                    patch.object(LibcanManager, "CACHE_DIR", temp), \
+                    patch("src.parser.libmanager.get", side_effect=[response]):
+                self.assertEqual(LibcanManager.get_standard_names("abc"), {})
 
     def test_concrete_manager_contracts(self):
         """

@@ -89,13 +89,12 @@ class LibManager(ABC):
             "Subclasses must implement the check_commit_existence method.")
 
     @staticmethod
-    def download(  # pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments
+    def download(  # pylint: disable=too-many-locals
             commit_hash: str,
             network: str,
             in_url: str | list[str],
             cache: str,
-            token: str = None,
-            additional_files: list[tuple[str, str]] | None = None) -> bool:
+            token: str = None) -> bool:
         '''
         Downloads the protobuf descriptor for a given commit hash and network from the repository.
         Args:
@@ -104,8 +103,6 @@ class LibManager(ABC):
             url (str|list[str]): URL or list of URLs from which to download the protobuf descriptor
             cache (str): Path to the cache directory where the downloaded proto file will be stored
             token (str): The GitHub personal access token for authentication
-            additional_files (list[tuple[str, str]]): Optional files to download after
-                the proto. Each tuple contains the URL and the path beneath the version cache.
         Returns:
             bool: True if the download is successful, False otherwise
         '''
@@ -154,23 +151,6 @@ class LibManager(ABC):
             os.makedirs(os.path.dirname(proto_file), exist_ok=True)
             with open(proto_file, "w", encoding="utf-8") as fh:
                 fh.write(resp.text)
-            for extra_url, extra_path in additional_files or []:
-                try:
-                    logger.info("protobuf_manager: URL: %s", extra_url)
-                    extra_resp = get(extra_url, headers=headers, timeout=10)
-                    if not extra_resp.ok:
-                        logger.warning(
-                            "protobuf_manager: Additional file %s was not downloaded: %s",
-                            extra_url, extra_resp.status_code)
-                        continue
-                    extra_file = os.path.join(version_dir, extra_path)
-                    os.makedirs(os.path.dirname(extra_file), exist_ok=True)
-                    with open(extra_file, "w", encoding="utf-8") as extra_fh:
-                        extra_fh.write(extra_resp.text)
-                except Exception as e:  # pylint: disable=broad-exception-caught
-                    logger.warning(
-                        "protobuf_manager: Failed to save additional file '%s': %s",
-                        extra_url, e)
             return True
         except Exception as e:  # pylint: disable=broad-exception-caught
             logger.error(
@@ -247,10 +227,9 @@ class LibcanManager(LibManager):
     ]
     '''URLs to the raw .proto files in the can and libcan-sw repositories'''
 
-    LIBCAN_CATALOG_URL: str = (
-        "https://raw.githubusercontent.com/eagletrt/libcan-sw/master/catalog.json"
-    )
-    '''URL to the libcan field catalog.'''
+    LIBCAN_CATALOG_URL: str = "https://raw.githubusercontent.com" \
+    "/eagletrt/libcan-sw/hash/catalog.json"
+    '''URL to the field catalog in the libcan-sw repository'''
     CATALOG_FILENAME: str = "catalog.json"
     '''Filename used to cache the libcan field catalog per proto version.'''
 
@@ -285,11 +264,7 @@ class LibcanManager(LibManager):
                                    network,
                                    LibcanManager.CAN_PROTO_URLS,
                                    cache=LibcanManager.CACHE_DIR,
-                                   token=LibcanManager.TOKEN,
-                                   additional_files=[
-                                       (LibcanManager.LIBCAN_CATALOG_URL,
-                                        LibcanManager.CATALOG_FILENAME)
-                                   ])
+                                   token=LibcanManager.TOKEN)
 
     @staticmethod
     def catalog_path(commit_hash: str) -> str:
@@ -299,18 +274,18 @@ class LibcanManager(LibManager):
 
     @staticmethod
     def download_catalog(commit_hash: str) -> bool:
-        """Download and cache the libcan catalog for an existing proto version."""
+        """Download and cache the catalog of the given libcan commit."""
         headers: json = {}
         if LibcanManager.TOKEN:
             headers = {"Authorization": f"Bearer {LibcanManager.TOKEN}"}
         try:
-            response = get(LibcanManager.LIBCAN_CATALOG_URL,
-                           headers=headers,
-                           timeout=10)
+            url = LibcanManager.LIBCAN_CATALOG_URL.replace("hash", commit_hash)
+            logger.info("protobuf_manager: URL: %s", url)
+            response = get(url, headers=headers, timeout=10)
             if not response.ok:
                 logger.warning(
-                    "protobuf_manager: Catalog was not downloaded: %s",
-                    response.status_code)
+                    "protobuf_manager: Catalog for version %s not downloaded: %s",
+                    commit_hash, response.status_code)
                 return False
             version_dir = os.path.join(LibcanManager.CACHE_DIR, commit_hash)
             os.makedirs(version_dir, exist_ok=True)
@@ -345,27 +320,50 @@ class LibcanManager(LibManager):
         return None
 
     @staticmethod
-    def standard_names(catalog: dict | None, network: str,
-                       measurement: str) -> dict[str, str]:
-        """Return catalog standard names indexed by decoded field name."""
-        if not isinstance(catalog, dict):
+    def get_standard_names(
+            commit_hash: str) -> dict[tuple[str, str], dict[str, str]]:
+        '''
+        Returns the standard names of the fields of a libcan version.
+        The catalog is downloaded if it is not cached. It is optional, so any
+        failure results in an empty dictionary.
+        Args:
+            commit_hash (str): The libcan commit hash.
+        Returns:
+            dict[tuple[str, str], dict[str, str]]: Lowercase (network, message)
+                -> {field name: standard name}
+        '''
+        catalog = LibcanManager.load_catalog(commit_hash)
+        if catalog is None and LibcanManager.download_catalog(commit_hash):
+            catalog = LibcanManager.load_catalog(commit_hash)
+        if catalog is None:
             return {}
-        for network_entry in catalog.get("networks", []):
-            if not isinstance(network_entry, dict) or str(
-                    network_entry.get(
-                        "name", "")).casefold() != str(network).casefold():
-                continue
-            for message in network_entry.get("messages", []):
-                if not isinstance(message, dict) or str(message.get(
-                        "name", "")).casefold() != str(measurement).casefold():
-                    continue
-                return {
-                    str(field["name"]): str(field["standard_name"])
-                    for field in message.get("fields", [])
-                    if isinstance(field, dict) and field.get("name")
-                    is not None and field.get("standard_name") is not None
+        try:
+            return {
+                (network["name"].lower(), message["name"].lower()): {
+                    LibcanManager._saved_field_name(field):
+                    field["standard_name"]
+                    for field in message["fields"]
+                    if field.get("standard_name")
                 }
-        return {}
+                for network in catalog["networks"]
+                for message in network["messages"]
+            }
+        except (AttributeError, KeyError, TypeError) as e:
+            logger.warning(
+                "protobuf_manager: Unexpected libcan catalog format for version %s: %s",
+                commit_hash, e)
+            return {}
+
+    @staticmethod
+    def _saved_field_name(field: dict) -> str:
+        """
+        Return the name a catalog field is saved with. Multiplexed fields are
+        nested in the proto, so they are saved as <selector>_mux<value>_<name>.
+        """
+        mux = field.get("mux")
+        if mux:
+            return f"{mux['selector']}_mux{mux['value']}_{field['name']}"
+        return field["name"]
 
 
 class LibgpsManager(LibManager):

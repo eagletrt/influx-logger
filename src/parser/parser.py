@@ -100,8 +100,14 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
         Set of blacklisted networks that have failed to 
         download their .proto descriptor.
         '''
-        self.can_catalogs: dict[tuple[str, str, str], dict[str, Any]] = {}
-        '''Cached libcan catalogs keyed by vehicle, device, and network.'''
+        self.can_standard_names: dict[str, dict[tuple[str, str],
+                                                dict[str, str]]] = {}
+        '''
+        Standard names of the CAN fields:
+        libcan version -> (network, message) -> {field: standard name}.
+        A version without catalog is stored as empty, so that
+        its catalog is requested only once.
+        '''
         self.blacklist_threshold: int = 3
         '''
         Threshold for blacklisting a network after consecutive
@@ -219,7 +225,7 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             with self.row_queue_not_empty:
                 self.row_queue_not_empty.notify_all()
 
-    def parse_msg(self, msg: tuple[list[str], bytes]) -> None:  # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches,too-many-statements
+    def parse_msg(self, msg: tuple[list[str], bytes]) -> None:  # pylint: disable=too-many-return-statements,too-many-locals
         """
         Parses a message and appends it to the destination list.
         Args:
@@ -323,17 +329,10 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             "device-id": device_id,
             "network": network,
         }
-        if library is LibcanManager:
-            catalog_key = (vehicle_id, device_id, network)
-            catalog = self.can_catalogs.get(catalog_key)
-            if catalog is None:
-                catalog = LibcanManager.load_catalog(version)
-                if catalog is None and self.protobuf_manager.proto_version_downloaded(
-                        version, network, LibcanManager):
-                    LibcanManager.download_catalog(version)
-                    catalog = LibcanManager.load_catalog(version)
-            if catalog is not None:
-                self.can_catalogs[catalog_key] = catalog
+        # Load the field standard names the first time a libcan version is used
+        if library is LibcanManager and version not in self.can_standard_names:
+            self.can_standard_names[
+                version] = LibcanManager.get_standard_names(version)
         # If the message content contains a "valuesPack" key and its value is a dictionary,
         # extract the inner dictionary for processing
         if "valuesPack" in message_content and isinstance(
@@ -503,51 +502,60 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
 
     def _save_record(self, record: dict[str, Any], measurement: str,
                      tags: dict[str, str]) -> None:
-        """Save a decoded record, adding catalog tags to libcan fields."""
-        catalog = self.can_catalogs.get(
-            (tags.get("vehicle-id",
-                      ""), tags.get("device-id", ""), tags.get("network", "")))
-        standard_names = LibcanManager.standard_names(catalog,
-                                                      tags.get("network", ""),
-                                                      measurement)
-        if standard_names:
-            timestamp_fields = {
-                key: value
-                for key, value in record.items() if key in TIMESTAMP_KEYS
-            }
-            value_fields = {
-                key: value
-                for key, value in record.items() if key not in TIMESTAMP_KEYS
-            }
-            for field_name, field_value in value_fields.items():
-                field_record = dict(timestamp_fields)
-                field_record[field_name] = field_value
-                field_tags = dict(tags)
-                standard_name = standard_names.get(field_name)
-                if standard_name is not None:
-                    field_tags["standard_name"] = standard_name
-                self._append_line(field_record, measurement, field_tags)
-            return
-        self._append_line(record, measurement, tags)
-
-    def _append_line(self, record: dict[str, Any], measurement: str,
-                     tags: dict[str, str]) -> None:
-        """Create and enqueue one line, preserving parser error handling."""
+        """
+        Saves a row-wise record to the destination list.
+        InfluxDB tags apply to a whole point, so each field with a standard
+        name is saved in its own line, tagged with "standard_name".
+        The remaining fields are saved together without that tag.
+        Args:
+            record (dict[str, Any]): The row-wise record to be saved.
+            measurement (str): The name of the measurement associated with the record.
+            tags (dict[str, str]): A dictionary of tags associated with the record.
+        """
         try:
             line: Line = Line.from_object(record, measurement, tags)
-        except ValueError as e:
-            if str(e) == "Missing fields":
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            if isinstance(e, ValueError) and str(e) == "Missing fields":
                 return
             logger.error(
                 "parser: Error creating Line from record for measurement '%s': %s",
                 measurement, str(e))
             return
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.error(
-                "parser: Error creating Line from record for measurement '%s': %s",
-                measurement, str(e))
+        standard_names = self._get_standard_names(measurement, tags)
+        if not standard_names:
+            self.__append_to_destination_list(line)
             return
-        self.__append_to_destination_list(line)
+        untagged_fields: dict[str, Any] = {}
+        for field, value in Line.flatten_fields(line.fields).items():
+            standard_name = standard_names.get(field)
+            if standard_name is None:
+                untagged_fields[field] = value
+                continue
+            self.__append_to_destination_list(
+                Line(measurement, {
+                    **tags, "standard_name": standard_name
+                }, {field: value}, line.timestamp))
+        if untagged_fields:
+            self.__append_to_destination_list(
+                Line(measurement, tags, untagged_fields, line.timestamp))
+
+    def _get_standard_names(self, measurement: str,
+                            tags: dict[str, str]) -> dict[str, str]:
+        """
+        Returns the standard names of the fields of a CAN message,
+        according to the libcan version of the device that sent it.
+        Args:
+            measurement (str): The name of the message.
+            tags (dict[str, str]): The tags identifying device and network.
+        Returns:
+            dict[str, str]: {field: standard name}, empty if not available.
+        """
+        device_key = f"{tags.get('vehicle-id')}/{tags.get('device-id')}"
+        with self.__parser_state_lock:
+            version = self.device_versions.get(device_key,
+                                               {}).get(LibcanManager)
+        message_key = (tags.get("network", "").lower(), measurement.lower())
+        return self.can_standard_names.get(version, {}).get(message_key, {})
 
     @staticmethod
     def _expand_columnar_record(
