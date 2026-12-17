@@ -122,8 +122,8 @@ class TestLine(TestCase):
 
         point_class.assert_called_once_with("SAMPLE")
 
-    def test_to_point_serializes_nested_field_values(self):
-        """Serialize nested field values as compact JSON."""
+    def test_to_point_flattens_nested_field_values(self):
+        """Store nested mapping values as individual prefixed fields."""
         line = Line(
             measurement="sample",
             tags={},
@@ -139,4 +139,6 @@ class TestLine(TestCase):
         if fields is None:
             fields = getattr(point, "_fields")
 
-        self.assertEqual(fields["group_mux1"], '{"channel":2,"enabled":true}')
+        self.assertEqual(fields["group_mux1_channel"], 2)
+        self.assertTrue(fields["group_mux1_enabled"])
+        self.assertNotIn("group_mux1", fields)
