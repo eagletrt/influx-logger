@@ -113,6 +113,15 @@ class TestLine(TestCase):
         self.assertTrue(fields["bool_field"])
         self.assertIsInstance(fields["bool_field"], bool)
 
+    @patch("src.utils.line.Point")
+    def test_to_point_uppercases_measurement(self, point_class):
+        """Use an uppercase measurement name when creating the Influx point."""
+        line = Line("sample", {}, {"value": 1}, 123)
+
+        line.to_point()
+
+        point_class.assert_called_once_with("SAMPLE")
+
     def test_to_point_serializes_nested_field_values(self):
         """Serialize nested field values as compact JSON."""
         line = Line(
