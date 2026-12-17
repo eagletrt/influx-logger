@@ -1,0 +1,4 @@
+[submodule "telemetry-mqtt-topics"]
+	path = telemetry-mqtt-topics
+	url = https://github.com/eagletrt/telemetry-mqtt-topics
+	branch = build
