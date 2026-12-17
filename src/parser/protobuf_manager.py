@@ -147,6 +147,7 @@ class _DecoderWrapper:
             message,
             preserving_proto_field_name=True,
             use_integers_for_enums=True,
+            always_print_fields_with_no_presence=True,
         )
         return self._restore_descriptor_types(
             decoded, getattr(message, "DESCRIPTOR", None))
