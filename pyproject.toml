@@ -45,9 +45,14 @@ packages = [
 
 [tool.ruff]
 line-length = 100
+# Generated code from the telemetry-mqtt-topics submodule
+extend-exclude = ["telemetry-mqtt-topics"]
+force-exclude = true
 
 [tool.pylint.main]
 source-roots = ["."]
+# Generated code from the telemetry-mqtt-topics submodule
+ignore-paths = ["^telemetry-mqtt-topics/.*$"]
 
 [tool.ruff.lint]
 select = ["E", "F", "UP", "I", "N"]
@@ -56,6 +61,9 @@ select = ["E", "F", "UP", "I", "N"]
 ignore_patterns = [
   ".venv/*",
   "**/.venv/*",
+  # Generated code from the telemetry-mqtt-topics submodule
+  "telemetry-mqtt-topics/*",
+  "**/telemetry-mqtt-topics/*",
 ]
 
 [tool.pytest.ini_options]

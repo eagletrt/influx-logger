@@ -14,6 +14,14 @@ from src.influx.influx_writer import InfluxWriter
 from src.parser.libmanager import LibSerializersManager
 from src.parser.protobuf_manager import LibcanManager, LibgpsManager
 from src.utils.logger_utils import logger
+from src.utils.mqtt_topics import ANY, data_network_topic, topics
+
+SERIALIZERS_VERSION_TOPIC: str = topics.get_topic_info_version_serializers(
+    ANY, ANY)
+LIBCAN_VERSION_TOPIC: str = topics.get_topic_info_version_libcan(ANY, ANY)
+GPSLIB_VERSION_TOPIC: str = topics.get_topic_info_version_gpslib(ANY, ANY)
+DATA_TOPIC: str = data_network_topic(ANY, ANY)
+STATUS_INFO_TOPIC: str = topics.get_topic_status_info(ANY, ANY)
 
 
 class MsgDispatcher:
@@ -35,13 +43,12 @@ class MsgDispatcher:
                  mqtt: MQTTConnection = None,
                  vehicle_whitelist: list = None) -> None:
         self.topic_callbacks: dict[str, Callable] = {
-            "+/+/info/version/serializers":
-            self.handle_serializers_version_message,
-            #"+/+/version":              self.handle_canlib_version_message,
-            "+/+/info/version/libcan": self.handle_libcan_version_message,
-            "+/+/info/version/gpslib": self.handle_libgps_version_message,
-            "+/+/data/+": self.handle_data_message,
-            "+/+/status/info": self.handle_tlm_status_message,
+            SERIALIZERS_VERSION_TOPIC: self.handle_serializers_version_message,
+            #topics.get_topic_device_version(ANY, ANY): self.handle_canlib_version_message,
+            LIBCAN_VERSION_TOPIC: self.handle_libcan_version_message,
+            GPSLIB_VERSION_TOPIC: self.handle_libgps_version_message,
+            DATA_TOPIC: self.handle_data_message,
+            STATUS_INFO_TOPIC: self.handle_tlm_status_message,
         }
         self.influx_writer: InfluxWriter = influx_writer
         self.mqtt: MQTTConnection = mqtt
@@ -98,12 +105,12 @@ class MsgDispatcher:
         # The MQTT client processes broker packets in order, so the version
         # callback registers each device before retained status is delivered.
         version_topics = [
-            "+/+/info/version/serializers",
-            "+/+/info/version/libcan",
-            "+/+/info/version/gpslib",
+            SERIALIZERS_VERSION_TOPIC,
+            LIBCAN_VERSION_TOPIC,
+            GPSLIB_VERSION_TOPIC,
         ]
         status_topics = [
-            "+/+/status/info",
+            STATUS_INFO_TOPIC,
         ]
         for topic in version_topics + status_topics:
             try:
@@ -224,7 +231,7 @@ class MsgDispatcher:
                 vehicle_id, device_id)
             if self.mqtt.connection:
                 self.mqtt.connection.subscribe(
-                    f"{vehicle_id}/{device_id}/data/+")
+                    data_network_topic(vehicle_id, device_id))
                 logger.info(
                     "msg_dispatcher: Commit %s exists, device '%s/%s' will be considered",
                     version, vehicle_id, device_id)
