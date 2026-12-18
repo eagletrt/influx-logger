@@ -7,6 +7,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 # Copy source code to working directory
 COPY ./src /app/src
+# Copy generated MQTT topics (git submodule)
+COPY ./telemetry-mqtt-topics/inc /app/telemetry-mqtt-topics/inc
 
 # Bidirectionally mount cache directory to persist downloaded .proto files across container runs
 # VOLUME /app/cache

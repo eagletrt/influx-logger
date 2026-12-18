@@ -13,6 +13,7 @@ from statemachine.transition_list import TransitionList
 
 from src.parser.telemetry_state import TelemetryState
 from src.utils.logger_utils import logger
+from src.utils.mqtt_topics import topics
 
 TLM_LOGGING_STATES: set[int] = {
     2,  # TelemetryState.SETUP_RUN.value,
@@ -113,7 +114,9 @@ class ParserFSM(StateMachine):  # pylint: disable=too-many-instance-attributes
         if self._topic is not None:
             return self._topic
         if self.vehicle_id and self.device_id:
-            return f"{self.vehicle_id}/{self.device_id}/info/status/influx-logger/parserfsm"
+            info_topic: str = topics.get_topic_info(self.vehicle_id,
+                                                    self.device_id)
+            return f"{info_topic}/status/influx-logger/parserfsm"
         return None
 
     @topic.setter
