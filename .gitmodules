@@ -1,0 +1,4 @@
+[submodule "lib/mqtt_topics"]
+	path = lib/mqtt_topics
+	url = https://github.com/eagletrt/telemetry-mqtt-topics
+	branch = build-python-std
