@@ -45,6 +45,7 @@ packages = [
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["lib"]
 
 [tool.pylint.main]
 source-roots = ["."]
@@ -56,6 +57,7 @@ select = ["E", "F", "UP", "I", "N"]
 ignore_patterns = [
   ".venv/*",
   "**/.venv/*",
+  "lib/*",
 ]
 
 [tool.pytest.ini_options]
