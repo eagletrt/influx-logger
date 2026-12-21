@@ -146,10 +146,10 @@ class Line:
         Returns:
             influxdb_client.Point: The converted InfluxDB Point object.
         '''
-        point: Point = Point(self.measurement.upper())
+        point: Point = Point(self.measurement)
         for key, value in self.tags.items():
             point.tag(key, value)
-        for field, value in Line._flatten_fields(self.fields).items():
+        for field, value in Line.flatten_fields(self.fields).items():
             point.field(field, value)
         normalized_timestamp = self._normalize_timestamp(
             self.timestamp, timestamp_precision)
@@ -157,8 +157,8 @@ class Line:
         return point
 
     @staticmethod
-    def _flatten_fields(fields: dict[str, Any],
-                        prefix: str = "") -> dict[str, Any]:
+    def flatten_fields(fields: dict[str, Any],
+                       prefix: str = "") -> dict[str, Any]:
         """Flatten nested mappings into InfluxDB-compatible scalar fields.
 
         InfluxDB fields cannot contain mappings. Nested mappings are therefore
@@ -166,16 +166,20 @@ class Line:
         their previous JSON representation for backwards compatibility.
         """
         flattened: dict[str, Any] = {}
-        for key, value in fields.items():
-            field_name = f"{prefix}_{key}" if prefix else str(key)
+        # Explicit stack instead of recursion. Children are pushed in reverse
+        # so that fields are visited in their original order.
+        pending: list[tuple[str, Any]] = [(prefix, fields)]
+        while pending:
+            name, value = pending.pop()
             if isinstance(value, dict):
-                flattened.update(Line._flatten_fields(value, field_name))
+                pending.extend((f"{name}_{key}" if name else str(key), child)
+                               for key, child in reversed(value.items()))
             elif isinstance(value, (list, tuple)):
-                flattened[field_name] = json.dumps(value,
-                                                   separators=(",", ":"),
-                                                   default=str)
+                flattened[name] = json.dumps(value,
+                                             separators=(",", ":"),
+                                             default=str)
             else:
-                flattened[field_name] = value
+                flattened[name] = value
         return flattened
 
     def __str__(self) -> str:

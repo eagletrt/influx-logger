@@ -1,12 +1,14 @@
 """
 A parser for processing incoming messages and converting them into InfluxDB points.
 """
+from dataclasses import dataclass
 from queue import Empty, Queue
 from threading import Condition, Lock, RLock, Thread, Timer
 from typing import Any
 
 from influxdb_client import Point
 
+from src.parser.catalog import Catalog
 from src.parser.libmanager import LibcanManager, LibgpsManager, LibSerializersManager
 from src.parser.parserfsm import ParserFSM
 from src.parser.protobuf_manager import ProtobufManager
@@ -14,6 +16,30 @@ from src.utils.bucket_type import BucketType
 from src.utils.line import Line
 from src.utils.logger_utils import logger
 from src.utils.timestamp import TIMESTAMP_KEYS
+
+UNKNOWN_MEASUREMENT: str = "unknown"
+'''Measurement of the signals without a standard name.'''
+VALUE_FIELD: str = "value"
+'''Field holding the value of a signal saved under its standard name.'''
+ANTENNA_KEY: str = "antenna_name"
+'''Key of the antenna that produced a GPS message.'''
+CATALOG_LIBRARIES: tuple[type, ...] = (LibcanManager, LibgpsManager)
+'''Libraries whose signals are described by a catalog.'''
+
+
+@dataclass(frozen=True)
+class RecordOrigin:
+    '''
+    Where a decoded record comes from, used to name its signals.
+
+    Attributes:
+        network (str): The network the record was received on.
+        catalog (Catalog | None): The catalog of the library that decoded it.
+        antenna (str | None): The antenna that produced it (GPS only).
+    '''
+    network: str = ""
+    catalog: Catalog | None = None
+    antenna: str | None = None
 
 
 class Parser(Thread):  # pylint: disable=too-many-instance-attributes
@@ -99,6 +125,12 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
         '''
         Set of blacklisted networks that have failed to 
         download their .proto descriptor.
+        '''
+        self.catalogs: dict[tuple[type, str], Catalog] = {}
+        '''
+        Catalogs of the standard names: (library, version) -> Catalog.
+        A version whose catalog is not available is not stored,
+        so that it is requested again the next time the version is registered.
         '''
         self.blacklist_threshold: int = 3
         '''
@@ -238,7 +270,8 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
         key = f"{vehicle_id}/{device_id}"
         # Library type to be used for decoding the message,
         # determined based on the network identifier.
-        library: type = LibcanManager if network != "gps" else LibgpsManager
+        library: type = (LibgpsManager if network == LibgpsManager.NETWORK else
+                         LibcanManager)
         with self.__parser_state_lock:
             version = self.device_versions.get(key, {}).get(library)
         if version is None:
@@ -319,8 +352,9 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
         tags = {
             "vehicle-id": vehicle_id,
             "device-id": device_id,
-            "network": network,
         }
+        with self.__parser_state_lock:
+            catalog = self.catalogs.get((library, version))
         # If the message content contains a "valuesPack" key and its value is a dictionary,
         # extract the inner dictionary for processing
         if "valuesPack" in message_content and isinstance(
@@ -332,7 +366,8 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
         #logger.info(
         #    "parser: Committing message content for network '%s' with version %s: %s",
         #    network, version, message_content)
-        self.commit_to_destination_list(message_content, tags)
+        self.commit_to_destination_list(message_content, tags,
+                                        RecordOrigin(network, catalog))
 
     def timer_touch(self) -> None:
         """
@@ -391,40 +426,34 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             # have been added to the destination list
             self.points_increased.notify_all()
 
-    def commit_to_destination_list(self, message_content: dict[str, Any],
-                                   tags: dict[str, str]) -> None:
+    def commit_to_destination_list(self,
+                                   message_content: dict[str, Any],
+                                   tags: dict[str, str],
+                                   origin: RecordOrigin = None) -> None:
         """
-        Commits a record to the line repository by creating a Line object and 
+        Commits a record to the line repository by creating a Line object and
         adding it to the destination list.
         Args:
             message_content (dict[str, Any]): Message content
             tags (dict[str, str]): Tags to commit with the record
+            origin (RecordOrigin, optional): Network and catalog of the message
         """
-        additional_signals: dict[str, str] = {}
-        if 'antenna_name' in message_content:
-            additional_signals['antenna_name'] = message_content[
-                'antenna_name']
+        origin = origin or RecordOrigin()
+        # GPS packs carry the antenna that produced them,
+        # which is part of the name of their signals
+        antenna = message_content.get(ANTENNA_KEY)
+        if antenna:
+            origin = RecordOrigin(origin.network, origin.catalog, antenna)
         # Iterate through the measurements and their corresponding records in
         # the message content, pushing each record to the line repository
         for measurement, record_list in message_content.items():
             if isinstance(record_list, list):
                 for record in record_list:
                     try:
-                        if additional_signals and isinstance(record, dict):
-                            record.update(additional_signals)
-                    except Exception:  # pylint: disable=broad-exception-caught
-                        #logger.warning(
-                        #    "parser: Failed to update record with additional" \
-                        #        "signals for measurement" \
-                        #        "'%s': %s",
-                        #        measurement, record
-                        #        )
-                        pass
-                    try:
                         #logger.info("parser: Measurement '%s': %s",
                         #            measurement, record
                         #            )
-                        self.push(measurement, record, tags)
+                        self.push(measurement, record, tags, origin)
                     except ValueError as e:
                         logger.error(
                             "parser: Skipping invalid record for measurement '%s': %s",
@@ -434,14 +463,17 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
                     #logger.info("parser: Non List Measurement '%s': %s",
                     #            measurement, records
                     #            )
-                    self.push(measurement, record_list, tags)
+                    self.push(measurement, record_list, tags, origin)
                 except ValueError:
                     #logger.error("parser: Skipping invalid record for measurement '%s': %s",
                     #             measurement, e)
                     pass
 
-    def push(self, measurement: str, record: Any, tags: dict[str,
-                                                             str]) -> None:
+    def push(self,
+             measurement: str,
+             record: Any,
+             tags: dict[str, str],
+             origin: RecordOrigin = None) -> None:
         '''
         Pushes a record to the line repository by creating a Line object and
         adding it to the destination list.
@@ -449,6 +481,7 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             measurement (str): The name of the measurement associated with the record.
             record (Any): The record to be pushed, which can be a dictionary or any other type.
             tags (dict[str, str]): A dictionary of tags associated with the record.
+            origin (RecordOrigin, optional): Network and catalog of the record.
         '''
         #logger.info("parser: Pushing record for measurement '%s': %s",
         #            measurement, record)
@@ -468,10 +501,7 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
                         # Expand the columnar record into row-wise records
                         for row in Parser._expand_columnar_record(record):
                             # Push each row-wise record to the line repository
-                            line: Line = Line.from_object(
-                                row, measurement, tags)
-                            #logger.info("parser: Line: %s", line)
-                            self.__append_to_destination_list(line)
+                            self._save_record(row, measurement, tags, origin)
                 return
             #logger.info(
             #    "parser: Received row-wise record for measurement '%s': %s",
@@ -479,25 +509,7 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
             #    record
             #    )
             # Create a Line object from the record and add it to the destination list
-            try:
-                line: Line = Line.from_object(record, measurement, tags)
-            except ValueError as e:
-                if str(e) == "Missing fields":
-                    #logger.warning(
-                    #    "parser: Skipping record for measurement '%s' due to missing fields: %s",
-                    #    measurement, record)
-                    return
-                logger.error(
-                    "parser: Error creating Line from record for measurement '%s': %s",
-                    measurement, str(e))
-                return
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.error(
-                    "parser: Error creating Line from record for measurement '%s': %s",
-                    measurement, str(e))
-                return
-            #logger.info("parser: Line: %s", line)
-            self.__append_to_destination_list(line)
+            self._save_record(record, measurement, tags, origin)
         elif isinstance(record, str):
             #logger.warning(
             #    "Handler: Received a string record for measurement '%s': %s. Skipping.",
@@ -508,6 +520,88 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
                 "Handler: Invalid record received from device for measurement '%s', type: %s.",
                 measurement, type(record))
             return
+
+    def _save_record(self,
+                     record: dict[str, Any],
+                     measurement: str,
+                     tags: dict[str, str],
+                     origin: RecordOrigin = None) -> None:
+        """
+        Saves a row-wise record to the destination list.
+        Each signal with a standard name is saved in its own line, whose
+        measurement is the standard name and whose only field is VALUE_FIELD.
+        The signals without a standard name are saved together in one
+        UNKNOWN_MEASUREMENT line, each in a field named after its origin.
+        Args:
+            record (dict[str, Any]): The row-wise record to be saved.
+            measurement (str): The name of the message the record belongs to.
+            tags (dict[str, str]): A dictionary of tags associated with the record.
+            origin (RecordOrigin, optional): Network and catalog of the record.
+        """
+        origin = origin or RecordOrigin()
+        try:
+            line: Line = Line.from_object(record, measurement, tags)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            if isinstance(e, ValueError) and str(e) == "Missing fields":
+                return
+            logger.error(
+                "parser: Error creating Line from record for measurement '%s': %s",
+                measurement, str(e))
+            return
+        for signal_line in Parser.signal_lines(line, origin):
+            self.__append_to_destination_list(signal_line)
+
+    @staticmethod
+    def signal_lines(line: Line, origin: RecordOrigin) -> list[Line]:
+        """
+        Splits a message line into the lines saved in InfluxDB.
+        Each signal with a standard name gets its own line, whose
+        measurement is the standard name and whose only field is VALUE_FIELD.
+        The signals without a standard name are gathered in one
+        UNKNOWN_MEASUREMENT line, each in a field named after its origin.
+        Args:
+            line (Line): A line whose measurement is the message name
+                and whose fields are the signals of the message.
+            origin (RecordOrigin): Network, catalog and antenna of the message.
+        Returns:
+            list[Line]: The lines to save, with the tags of the message line.
+        """
+        lines: list[Line] = []
+        unknown_fields: dict[str, Any] = {}
+        for signal, value in Line.flatten_fields(line.fields).items():
+            if signal == ANTENNA_KEY:
+                continue
+            standard_name = (origin.catalog.standard_name(
+                origin.network, line.measurement, signal, origin.antenna)
+                             if origin.catalog else None)
+            if standard_name is None:
+                unknown_fields[Parser._unknown_field_name(
+                    origin, line.measurement, signal)] = value
+                continue
+            lines.append(
+                Line(standard_name, line.tags, {VALUE_FIELD: value},
+                     line.timestamp))
+        if unknown_fields:
+            lines.append(
+                Line(UNKNOWN_MEASUREMENT, line.tags, unknown_fields,
+                     line.timestamp))
+        return lines
+
+    @staticmethod
+    def _unknown_field_name(origin: RecordOrigin, message: str,
+                            signal: str) -> str:
+        """
+        Returns the field name of a signal saved in UNKNOWN_MEASUREMENT:
+        <network>[_<antenna>]_<MESSAGE>_<signal>.
+        Args:
+            origin (RecordOrigin): Network and antenna of the signal.
+            message (str): The name of the message the signal belongs to.
+            signal (str): The name of the signal.
+        Returns:
+            str: The field name.
+        """
+        parts = [origin.network, origin.antenna, message.upper(), signal]
+        return "_".join(part for part in parts if part)
 
     @staticmethod
     def _expand_columnar_record(
@@ -643,6 +737,8 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
         """
         device_key = f"{vehicle_id}/{device_id}"
         fsm_key = (vehicle_id, device_id)
+        if library in CATALOG_LIBRARIES:
+            self._load_catalog(library, version)
         with self.__parser_state_lock:
             self.device_versions.setdefault(device_key, {})[library] = version
             self.protobuf_manager.version_descriptors.setdefault(version, {})
@@ -663,6 +759,30 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
                         logger.error(
                             "parser: Failed to prepare telemetry status decoder "
                             "for serializers version %s", version)
+
+    def _load_catalog(self, library: type, version: str) -> None:
+        """
+        Loads the catalog of a library version, if not loaded yet.
+        The catalog is downloaded without holding the parser state lock,
+        so that parsing is not blocked by the request.
+        If it is not available, its signals are saved in UNKNOWN_MEASUREMENT
+        and it is requested again the next time the version is registered.
+        Args:
+            library (type): The library manager class of the version.
+            version (str): The library version.
+        """
+        with self.__parser_state_lock:
+            if (library, version) in self.catalogs:
+                return
+        catalog = library.get_catalog(version)
+        if catalog is None:
+            logger.warning(
+                "parser: No catalog for %s version %s, " \
+                "its signals will be saved in '%s'",
+                library.__name__, version, UNKNOWN_MEASUREMENT)
+            return
+        with self.__parser_state_lock:
+            self.catalogs[(library, version)] = catalog
 
     def pop_points(self,
                    bucket_type: BucketType,

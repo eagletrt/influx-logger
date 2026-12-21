@@ -38,10 +38,11 @@ def test_device_version_registration_is_safe_for_concurrent_callers() -> None:
         for version in versions
     ]
 
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
+    with patch.object(LibcanManager, "get_catalog", return_value=None):
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
 
     registered_version = parser.device_versions["vehicle/device"][
         LibcanManager]
