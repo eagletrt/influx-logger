@@ -114,13 +114,13 @@ class TestLine(TestCase):
         self.assertIsInstance(fields["bool_field"], bool)
 
     @patch("src.utils.line.Point")
-    def test_to_point_uppercases_measurement(self, point_class):
-        """Use an uppercase measurement name when creating the Influx point."""
-        line = Line("sample", {}, {"value": 1}, 123)
+    def test_to_point_keeps_measurement_case(self, point_class):
+        """Standard names are mixed case, so the measurement is kept as is."""
+        line = Line("Kraken_Sample_speed_mps", {}, {"value": 1}, 123)
 
         line.to_point()
 
-        point_class.assert_called_once_with("SAMPLE")
+        point_class.assert_called_once_with("Kraken_Sample_speed_mps")
 
     def test_to_point_flattens_nested_field_values(self):
         """Store nested mapping values as individual prefixed fields."""

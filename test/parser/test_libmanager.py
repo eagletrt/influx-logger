@@ -110,12 +110,42 @@ class TestLibManager(TestCase):
                 patch.object(LibcanManager, "CACHE_DIR", temp), \
                 patch("src.parser.libmanager.get") as get:
             get.return_value = MagicMock(ok=True, text=json.dumps(catalog))
-            self.assertEqual(LibcanManager.get_standard_names("abc"), expected)
-            self.assertEqual(LibcanManager.get_standard_names("abc"), expected)
+            self.assertEqual(LibcanManager.get_catalog("abc").names, expected)
+            self.assertEqual(LibcanManager.get_catalog("abc").names, expected)
             get.assert_called_once()
             self.assertIn("/libcan-sw/abc/catalog.json", get.call_args.args[0])
+            self.assertTrue((Path(temp) / "abc" / "catalog.json").exists())
 
-    def test_standard_names_are_empty_without_a_valid_catalog(self):
+    def test_gps_standard_names_come_from_the_gpslib_commit(self):
+        """The gpslib catalog is cached under the gps cache with its antennas."""
+        catalog = {
+            "antennas": [{
+                "name": "ANTENNA_MAIN",
+                "category": "GpsMain"
+            }],
+            "messages": [{
+                "name":
+                "GGA",
+                "pack_field":
+                "gga",
+                "fields": [{
+                    "name": "latitude",
+                    "standard_name": "{antenna}_Gga_latitude_deg"
+                }]
+            }]
+        }
+        with TemporaryDirectory() as temp, \
+                patch.object(LibgpsManager, "CACHE_DIR", temp), \
+                patch("src.parser.libmanager.get") as get:
+            get.return_value = MagicMock(ok=True, text=json.dumps(catalog))
+            result = LibgpsManager.get_catalog("abc")
+            self.assertEqual(
+                result.standard_name("gps", "gga", "latitude", "ANTENNA_MAIN"),
+                "GpsMain_Gga_latitude_deg")
+            self.assertIn("/gpslib/abc/catalog.json", get.call_args.args[0])
+            self.assertTrue((Path(temp) / "abc" / "catalog.json").exists())
+
+    def test_catalog_is_none_without_a_valid_catalog(self):
         """Missing, unreachable, or malformed catalogs are not fatal."""
         responses = [
             MagicMock(ok=False, status_code=404),
@@ -123,12 +153,28 @@ class TestLibManager(TestCase):
             MagicMock(ok=True, text="not json"),
             MagicMock(ok=True, text='{"networks": [{"name": null}]}'),
         ]
-        for response in responses:
-            with self.subTest(response=response), \
-                    TemporaryDirectory() as temp, \
-                    patch.object(LibcanManager, "CACHE_DIR", temp), \
-                    patch("src.parser.libmanager.get", side_effect=[response]):
-                self.assertEqual(LibcanManager.get_standard_names("abc"), {})
+        for manager in (LibcanManager, LibgpsManager):
+            for response in responses:
+                with self.subTest(manager=manager, response=response), \
+                        TemporaryDirectory() as temp, \
+                        patch.object(manager, "CACHE_DIR", temp), \
+                        patch("src.parser.libmanager.get", side_effect=[response]):
+                    self.assertIsNone(manager.get_catalog("abc"))
+
+    def test_invalid_catalog_is_not_cached(self):
+        """A response that is not JSON is not written to the cache."""
+        with TemporaryDirectory() as temp, \
+                patch.object(LibcanManager, "CACHE_DIR", temp), \
+                patch("src.parser.libmanager.get",
+                      return_value=MagicMock(ok=True, text="not json")):
+            self.assertFalse(LibcanManager.download_catalog("abc"))
+            self.assertFalse((Path(temp) / "abc" / "catalog.json").exists())
+
+    def test_library_without_catalog(self):
+        """Libraries without catalog URL never download one."""
+        with patch("src.parser.libmanager.get") as get:
+            self.assertIsNone(LibSerializersManager.get_catalog("abc"))
+            get.assert_not_called()
 
     def test_concrete_manager_contracts(self):
         """

@@ -10,16 +10,23 @@ from abc import ABC, abstractmethod
 # pylint: disable=no-name-in-module
 from requests import get
 
+from src.parser.catalog import Catalog
 from src.utils.logger_utils import logger
 
 
 class LibManager(ABC):
     '''
-    A utility class for interacting with the CAN and GPS repositories 
+    A utility class for interacting with the CAN and GPS repositories
     to check commit existence and download protobuf descriptors.
     '''
     CACHE_DIR: str = "cache"
     '''Base cache directory used for storing .proto files and descriptor sets.'''
+    TOKEN: str = None
+    '''GitHub personal access token used for authentication, if any.'''
+    CATALOG_URL: str = None
+    '''URL to the raw catalog.json of the library, None if it has none.'''
+    CATALOG_FILENAME: str = "catalog.json"
+    '''Filename used to cache the catalog of a library version.'''
 
     @staticmethod
     def proto_cache_path(proto_path: str) -> str:
@@ -197,6 +204,105 @@ class LibManager(ABC):
         raise NotImplementedError(
             "Subclasses must implement the download_proto_version method.")
 
+    @classmethod
+    def catalog_path(cls, commit_hash: str) -> str:
+        """Return the cached catalog path for a library version."""
+        return os.path.join(cls.CACHE_DIR, commit_hash,
+                            LibManager.CATALOG_FILENAME)
+
+    @classmethod
+    def download_catalog(cls, commit_hash: str) -> bool:
+        '''
+        Downloads the catalog of the given library commit and caches it.
+        The catalog is cached only if it is valid JSON.
+        Args:
+            commit_hash (str): The library commit hash.
+        Returns:
+            bool: True if the catalog has been downloaded and cached.
+        '''
+        if not cls.CATALOG_URL:
+            return False
+        headers: json = {}
+        if cls.TOKEN:
+            headers = {"Authorization": f"Bearer {cls.TOKEN}"}
+        try:
+            url = cls.CATALOG_URL.replace("hash", commit_hash)
+            logger.info("protobuf_manager: URL: %s", url)
+            response = get(url, headers=headers, timeout=10)
+            if not response.ok:
+                logger.warning(
+                    "protobuf_manager: Catalog for version %s not downloaded: %s",
+                    commit_hash, response.status_code)
+                return False
+            json.loads(response.text)
+            catalog_file = cls.catalog_path(commit_hash)
+            os.makedirs(os.path.dirname(catalog_file), exist_ok=True)
+            with open(catalog_file, "w", encoding="utf-8") as fh:
+                fh.write(response.text)
+            return True
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "protobuf_manager: Failed to download catalog for version %s: %s",
+                commit_hash, e)
+            return False
+
+    @classmethod
+    def load_catalog(cls, commit_hash: str) -> dict | None:
+        """Load a cached catalog, if one is available and valid."""
+        catalog_file = cls.catalog_path(commit_hash)
+        try:
+            with open(catalog_file, encoding="utf-8") as fh:
+                catalog = json.load(fh)
+            if isinstance(catalog, dict):
+                return catalog
+            logger.warning("protobuf_manager: Invalid catalog in %s",
+                           catalog_file)
+        except FileNotFoundError:
+            return None
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning("protobuf_manager: Failed to load catalog '%s': %s",
+                           catalog_file, e)
+        return None
+
+    @classmethod
+    def get_catalog(cls, commit_hash: str) -> Catalog | None:
+        '''
+        Returns the catalog of a library version.
+        The cached catalog is used if valid, otherwise it is downloaded.
+        Args:
+            commit_hash (str): The library commit hash.
+        Returns:
+            Catalog | None: The catalog, None if it is not available or invalid.
+        '''
+        if not cls.CATALOG_URL:
+            return None
+        raw = cls.load_catalog(commit_hash)
+        if raw is None and cls.download_catalog(commit_hash):
+            raw = cls.load_catalog(commit_hash)
+        if raw is None:
+            return None
+        try:
+            return cls._parse_catalog(raw)
+        except (AttributeError, KeyError, TypeError) as e:
+            logger.warning(
+                "protobuf_manager: Unexpected catalog format for version %s: %s",
+                commit_hash, e)
+            return None
+
+    @classmethod
+    def _parse_catalog(cls, raw: dict) -> Catalog:
+        '''
+        Builds the Catalog from the content of a catalog.json.
+        Libraries with a catalog override it according to their format.
+        Args:
+            raw (dict): The content of the catalog.json.
+        Returns:
+            Catalog: The standard names described by the catalog,
+                none for a library without a catalog format.
+        '''
+        del raw
+        return Catalog({})
+
 
 class LibcanManager(LibManager):
     '''
@@ -227,11 +333,9 @@ class LibcanManager(LibManager):
     ]
     '''URLs to the raw .proto files in the can and libcan-sw repositories'''
 
-    LIBCAN_CATALOG_URL: str = "https://raw.githubusercontent.com" \
+    CATALOG_URL: str = "https://raw.githubusercontent.com" \
     "/eagletrt/libcan-sw/hash/catalog.json"
     '''URL to the field catalog in the libcan-sw repository'''
-    CATALOG_FILENAME: str = "catalog.json"
-    '''Filename used to cache the libcan field catalog per proto version.'''
 
     CACHE_DIR: str = os.path.join(LibManager.CACHE_DIR, "can")
     '''Cache directory used for storing .proto files and descriptor sets for CAN.'''
@@ -266,93 +370,24 @@ class LibcanManager(LibManager):
                                    cache=LibcanManager.CACHE_DIR,
                                    token=LibcanManager.TOKEN)
 
-    @staticmethod
-    def catalog_path(commit_hash: str) -> str:
-        """Return the cached catalog path for a libcan version."""
-        return os.path.join(LibcanManager.CACHE_DIR, commit_hash,
-                            LibcanManager.CATALOG_FILENAME)
-
-    @staticmethod
-    def download_catalog(commit_hash: str) -> bool:
-        """Download and cache the catalog of the given libcan commit."""
-        headers: json = {}
-        if LibcanManager.TOKEN:
-            headers = {"Authorization": f"Bearer {LibcanManager.TOKEN}"}
-        try:
-            url = LibcanManager.LIBCAN_CATALOG_URL.replace("hash", commit_hash)
-            logger.info("protobuf_manager: URL: %s", url)
-            response = get(url, headers=headers, timeout=10)
-            if not response.ok:
-                logger.warning(
-                    "protobuf_manager: Catalog for version %s not downloaded: %s",
-                    commit_hash, response.status_code)
-                return False
-            version_dir = os.path.join(LibcanManager.CACHE_DIR, commit_hash)
-            os.makedirs(version_dir, exist_ok=True)
-            with open(LibcanManager.catalog_path(commit_hash),
-                      "w",
-                      encoding="utf-8") as fh:
-                fh.write(response.text)
-            return True
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.warning(
-                "protobuf_manager: Failed to save libcan catalog for version %s: %s",
-                commit_hash, e)
-            return False
-
-    @staticmethod
-    def load_catalog(commit_hash: str) -> dict | None:
-        """Load a cached libcan catalog, if one is available and valid."""
-        catalog_file = LibcanManager.catalog_path(commit_hash)
-        try:
-            with open(catalog_file, encoding="utf-8") as fh:
-                catalog = json.load(fh)
-            if isinstance(catalog, dict):
-                return catalog
-            logger.warning("protobuf_manager: Invalid libcan catalog in %s",
-                           catalog_file)
-        except FileNotFoundError:
-            return None
-        except (OSError, json.JSONDecodeError) as e:
-            logger.warning(
-                "protobuf_manager: Failed to load libcan catalog '%s': %s",
-                catalog_file, e)
-        return None
-
-    @staticmethod
-    def get_standard_names(
-            commit_hash: str) -> dict[tuple[str, str], dict[str, str]]:
+    @classmethod
+    def _parse_catalog(cls, raw: dict) -> Catalog:
         '''
-        Returns the standard names of the fields of a libcan version.
-        The catalog is downloaded if it is not cached. It is optional, so any
-        failure results in an empty dictionary.
+        Builds the Catalog from the libcan catalog.json:
+        networks[].messages[].fields[] -> (network, message) -> {field: name}.
         Args:
-            commit_hash (str): The libcan commit hash.
+            raw (dict): The content of the catalog.json.
         Returns:
-            dict[tuple[str, str], dict[str, str]]: Lowercase (network, message)
-                -> {field name: standard name}
+            Catalog: The standard names described by the catalog.
         '''
-        catalog = LibcanManager.load_catalog(commit_hash)
-        if catalog is None and LibcanManager.download_catalog(commit_hash):
-            catalog = LibcanManager.load_catalog(commit_hash)
-        if catalog is None:
-            return {}
-        try:
-            return {
-                (network["name"].lower(), message["name"].lower()): {
-                    LibcanManager._saved_field_name(field):
-                    field["standard_name"]
-                    for field in message["fields"]
-                    if field.get("standard_name")
-                }
-                for network in catalog["networks"]
-                for message in network["messages"]
+        return Catalog({
+            (network["name"], message["name"]): {
+                LibcanManager._saved_field_name(field): field["standard_name"]
+                for field in message["fields"] if field.get("standard_name")
             }
-        except (AttributeError, KeyError, TypeError) as e:
-            logger.warning(
-                "protobuf_manager: Unexpected libcan catalog format for version %s: %s",
-                commit_hash, e)
-            return {}
+            for network in raw["networks"]
+            for message in network["messages"]
+        })
 
     @staticmethod
     def _saved_field_name(field: dict) -> str:
@@ -376,9 +411,39 @@ class LibgpsManager(LibManager):
     GPS_PROTO_URL: str = "https://raw.githubusercontent.com" \
         "/eagletrt/gpslib/hash/network.proto"
     '''URL to the raw .proto file in the gps repository'''
+    CATALOG_URL: str = "https://raw.githubusercontent.com" \
+        "/eagletrt/gpslib/hash/catalog.json"
+    '''URL to the field catalog in the gps repository'''
+    NETWORK: str = "gps"
+    '''Name of the network the GPS messages are published on.'''
 
     CACHE_DIR: str = os.path.join(LibManager.CACHE_DIR, "gps")
     '''Cache directory used for storing .proto files and descriptor sets for GPS.'''
+
+    @classmethod
+    def _parse_catalog(cls, raw: dict) -> Catalog:
+        '''
+        Builds the Catalog from the gpslib catalog.json:
+        messages[].pack_field + fields[] -> ("gps", pack field) -> {field: name},
+        antennas[] -> {antenna name: category}.
+        Standard names may contain the antenna placeholder.
+        Args:
+            raw (dict): The content of the catalog.json.
+        Returns:
+            Catalog: The standard names described by the catalog.
+        '''
+        names = {
+            (cls.NETWORK, message["pack_field"]): {
+                field["name"]: field["standard_name"]
+                for field in message["fields"] if field.get("standard_name")
+            }
+            for message in raw["messages"]
+        }
+        antennas = {
+            antenna["name"]: antenna["category"]
+            for antenna in raw.get("antennas", [])
+        }
+        return Catalog(names, antennas)
 
     @staticmethod
     def check_commit_existence(commit_hash: str) -> bool:

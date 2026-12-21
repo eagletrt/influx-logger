@@ -3,8 +3,9 @@
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-from src.parser.libmanager import LibcanManager, LibSerializersManager
-from src.parser.parser import Parser
+from src.parser.catalog import Catalog
+from src.parser.libmanager import LibcanManager, LibgpsManager, LibSerializersManager
+from src.parser.parser import UNKNOWN_MEASUREMENT, VALUE_FIELD, Parser, RecordOrigin
 from src.utils.bucket_type import BucketType
 
 
@@ -99,16 +100,18 @@ class TestParserUnits(TestCase):
         self.assertEqual(len(points), 2)
         self.assertEqual(len(self.parser.pop_points(BucketType.ADR)), 1)
 
-    def test_standard_name_is_added_per_field(self):
-        """Fields with a standard name get their own line, others share one."""
-        self.parser.device_versions["v/d"] = {LibcanManager: "abc"}
-        self.parser.can_standard_names["abc"] = {
+    def test_standard_names_become_measurements(self):
+        """
+        Signals with a standard name are saved in their own line with a single
+        value field, the others are saved together in the unknown measurement.
+        """
+        catalog = Catalog({
             ("bms", "sample"): {
                 "speed": "Speed_mps",
                 "group_mux1_cell7": "Cell7_V"
             }
-        }
-        tags = {"vehicle-id": "v", "device-id": "d", "network": "bms"}
+        })
+        tags = {"vehicle-id": "v", "device-id": "d"}
         self.parser.push(
             "sample", {
                 "timestamp": 10,
@@ -118,69 +121,91 @@ class TestParserUnits(TestCase):
                     "cell7": 3.7
                 },
                 "other": 2
-            }, tags)
+            }, tags, RecordOrigin("bms", catalog))
 
         lines = self.parser.pop_points(BucketType.ADR)
-        self.assertEqual([(line.fields, line.tags.get("standard_name"))
-                          for line in lines], [({
-                              "speed": 3.5
-                          }, "Speed_mps"),
-                                               ({
-                                                   "group_mux1_cell7": 3.7
-                                               }, "Cell7_V"),
-                                               ({
-                                                   "group": 1,
-                                                   "other": 2
-                                               }, None)])
+        self.assertEqual([(line.measurement, line.fields) for line in lines],
+                         [("Speed_mps", {
+                             VALUE_FIELD: 3.5
+                         }), ("Cell7_V", {
+                             VALUE_FIELD: 3.7
+                         }),
+                          (UNKNOWN_MEASUREMENT, {
+                              "bms_SAMPLE_group": 1,
+                              "bms_SAMPLE_other": 2
+                          })])
         self.assertEqual({line.timestamp for line in lines}, {10})
-        self.assertNotIn("standard_name", tags)
+        for line in lines:
+            self.assertEqual(line.tags, {"vehicle-id": "v", "device-id": "d"})
 
-    def test_standard_names_follow_device_version(self):
-        """A device that changes libcan version uses the matching names."""
-        self.parser.can_standard_names = {
-            "old": {
-                ("bms", "sample"): {
-                    "speed": "Old"
-                }
-            },
-            "new": {
-                ("bms", "sample"): {
-                    "speed": "New"
-                }
-            },
-        }
-        tags = {"vehicle-id": "v", "device-id": "d", "network": "bms"}
-        for version in ("old", "new"):
-            self.parser.device_versions["v/d"] = {LibcanManager: version}
-            self.parser.push("sample", {"timestamp": 10, "speed": 1.0}, tags)
-        self.assertEqual([
-            line.tags["standard_name"]
-            for line in self.parser.pop_points(BucketType.ADR)
-        ], ["Old", "New"])
-
-    def test_missing_catalog_is_requested_once_and_data_is_saved(self):
-        """Without a catalog, messages are saved untagged and not retried."""
-        self.parser.device_versions["v/d"] = {LibcanManager: "abc"}
-        decoder = MagicMock()
-        decoder.decode.return_value = {
-            "sample": [{
-                "timestamp": 1,
-                "speed": 2
-            }]
-        }
-        self.parser.protobuf_manager.version_descriptors = {
-            "abc": {
-                "bms": decoder
-            }
-        }
-        with patch.object(LibcanManager, "get_standard_names",
-                          return_value={}) as get_standard_names:
-            self.parser.parse_msg((["v", "d", "bms"], b"x"))
-            self.parser.parse_msg((["v", "d", "bms"], b"x"))
-        get_standard_names.assert_called_once_with("abc")
+    def test_without_catalog_everything_is_unknown(self):
+        """Without a catalog, all the signals are saved as unknown."""
+        self.parser.push("sample", {
+            "timestamp": 10,
+            "speed": 1.0
+        }, {
+            "vehicle-id": "v",
+            "device-id": "d"
+        }, RecordOrigin("bms"))
         lines = self.parser.pop_points(BucketType.ADR)
-        self.assertEqual([line.fields for line in lines], [{"speed": 2}] * 2)
-        self.assertNotIn("standard_name", lines[0].tags)
+        self.assertEqual([(line.measurement, line.fields) for line in lines],
+                         [(UNKNOWN_MEASUREMENT, {
+                             "bms_SAMPLE_speed": 1.0
+                         })])
+
+    def test_gps_signals_use_the_antenna(self):
+        """GPS standard names and unknown fields depend on the antenna."""
+        catalog = Catalog(
+            {("gps", "gga"): {
+                 "latitude": "{antenna}_Gga_latitude_deg"
+             }},
+            antennas={"ANTENNA_MAIN": "GpsMain"})
+        for antenna in ("ANTENNA_MAIN", "ANTENNA_OTHER"):
+            self.parser.commit_to_destination_list(
+                {
+                    "antenna_name": antenna,
+                    "gga": [{
+                        "timestamp": 1,
+                        "latitude": 46.0,
+                        "altitude": 200.0
+                    }]
+                }, {
+                    "vehicle-id": "v",
+                    "device-id": "d"
+                }, RecordOrigin("gps", catalog))
+        lines = self.parser.pop_points(BucketType.ADR)
+        self.assertEqual([(line.measurement, line.fields) for line in lines],
+                         [("GpsMain_Gga_latitude_deg", {
+                             VALUE_FIELD: 46.0
+                         }),
+                          (UNKNOWN_MEASUREMENT, {
+                              "gps_ANTENNA_MAIN_GGA_altitude": 200.0
+                          }),
+                          (UNKNOWN_MEASUREMENT, {
+                              "gps_ANTENNA_OTHER_GGA_latitude": 46.0,
+                              "gps_ANTENNA_OTHER_GGA_altitude": 200.0
+                          })])
+
+    def test_catalog_is_loaded_at_version_registration(self):
+        """
+        Catalogs are loaded when a catalogued library version is registered,
+        and requested again if they were not available.
+        """
+        catalog = Catalog({})
+        with patch.object(LibcanManager,
+                          "get_catalog",
+                          side_effect=[None, catalog]) as get_catalog:
+            self.parser.register_device_version("v", "d", LibcanManager, "a")
+            self.assertNotIn((LibcanManager, "a"), self.parser.catalogs)
+            self.parser.register_device_version("v", "d", LibcanManager, "a")
+            self.parser.register_device_version("v", "d", LibcanManager, "a")
+        self.assertEqual(get_catalog.call_count, 2)
+        self.assertIs(self.parser.catalogs[(LibcanManager, "a")], catalog)
+        with patch.object(LibgpsManager, "get_catalog",
+                          return_value=catalog) as get_catalog:
+            self.parser.register_device_version("v", "d", LibgpsManager, "a")
+        get_catalog.assert_called_once_with("a")
+        self.assertIs(self.parser.catalogs[(LibgpsManager, "a")], catalog)
 
     def test_commit_records_handles_lists_and_invalid_empty_records(self):
         """
@@ -197,12 +222,13 @@ class TestParserUnits(TestCase):
                     "single": {
                         "y": 2
                     }
-                }, {"vehicle-id": "v"})
+                }, {"vehicle-id": "v"}, RecordOrigin("gps"))
         self.assertEqual(push.call_count, 4)
-        self.assertEqual(push.call_args_list[1].args[1], {
-            "x": 1,
-            "antenna_name": "a"
-        })
+        self.assertEqual(push.call_args_list[1].args, ("samples", {
+            "x": 1
+        }, {
+            "vehicle-id": "v"
+        }, RecordOrigin("gps", None, "a")))
 
     def test_parse_message_decodes_and_registers_measurements(self):
         """
@@ -210,7 +236,10 @@ class TestParserUnits(TestCase):
         to the appropriate destination list, and that register_device_version
         registers a decoder for the given version and message type.
         """
-        self.parser.register_device_version("v", "d", LibcanManager, "version")
+        catalog = Catalog({})
+        with patch.object(LibcanManager, "get_catalog", return_value=catalog):
+            self.parser.register_device_version("v", "d", LibcanManager,
+                                                "version")
         decoder = MagicMock()
         decoder.decode.return_value = {
             "valuesPack": {
@@ -222,9 +251,7 @@ class TestParserUnits(TestCase):
         }
         self.parser.protobuf_manager.version_descriptors["version"][
             "can"] = decoder
-        with patch.object(self.parser, "commit_to_destination_list") as commit, \
-                patch.object(LibcanManager, "get_standard_names",
-                             return_value={}):
+        with patch.object(self.parser, "commit_to_destination_list") as commit:
             self.parser.parse_msg((["v", "d", "can"], b"data"))
         decoder.decode.assert_called_once_with(b"data")
         commit.assert_called_once_with({"sample": [{
@@ -232,9 +259,8 @@ class TestParserUnits(TestCase):
             "x": 1
         }]}, {
             "vehicle-id": "v",
-            "device-id": "d",
-            "network": "can"
-        })
+            "device-id": "d"
+        }, RecordOrigin("can", catalog))
 
     def test_version_registration_and_telemetry_status_decoder(self):
         """
