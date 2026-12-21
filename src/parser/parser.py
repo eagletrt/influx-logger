@@ -548,24 +548,44 @@ class Parser(Thread):  # pylint: disable=too-many-instance-attributes
                 "parser: Error creating Line from record for measurement '%s': %s",
                 measurement, str(e))
             return
+        for signal_line in Parser.signal_lines(line, origin):
+            self.__append_to_destination_list(signal_line)
+
+    @staticmethod
+    def signal_lines(line: Line, origin: RecordOrigin) -> list[Line]:
+        """
+        Splits a message line into the lines saved in InfluxDB.
+        Each signal with a standard name gets its own line, whose
+        measurement is the standard name and whose only field is VALUE_FIELD.
+        The signals without a standard name are gathered in one
+        UNKNOWN_MEASUREMENT line, each in a field named after its origin.
+        Args:
+            line (Line): A line whose measurement is the message name
+                and whose fields are the signals of the message.
+            origin (RecordOrigin): Network, catalog and antenna of the message.
+        Returns:
+            list[Line]: The lines to save, with the tags of the message line.
+        """
+        lines: list[Line] = []
         unknown_fields: dict[str, Any] = {}
         for signal, value in Line.flatten_fields(line.fields).items():
             if signal == ANTENNA_KEY:
                 continue
             standard_name = (origin.catalog.standard_name(
-                origin.network, measurement, signal, origin.antenna)
+                origin.network, line.measurement, signal, origin.antenna)
                              if origin.catalog else None)
             if standard_name is None:
                 unknown_fields[Parser._unknown_field_name(
-                    origin, measurement, signal)] = value
+                    origin, line.measurement, signal)] = value
                 continue
-            self.__append_to_destination_list(
-                Line(standard_name, tags, {VALUE_FIELD: value},
+            lines.append(
+                Line(standard_name, line.tags, {VALUE_FIELD: value},
                      line.timestamp))
         if unknown_fields:
-            self.__append_to_destination_list(
-                Line(UNKNOWN_MEASUREMENT, tags, unknown_fields,
+            lines.append(
+                Line(UNKNOWN_MEASUREMENT, line.tags, unknown_fields,
                      line.timestamp))
+        return lines
 
     @staticmethod
     def _unknown_field_name(origin: RecordOrigin, message: str,
